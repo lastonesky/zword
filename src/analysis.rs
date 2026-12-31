@@ -293,7 +293,14 @@ impl InstructionSet {
     pub(crate) fn for_format(format: &str, architecture: &str) -> Option<Self> {
         match architecture {
             "x86_64" => Some(Self::X86),
-            "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            "i386"
+                if matches!(
+                    format,
+                    "elf" | "pe" | crate::le::FORMAT_LE | crate::le::FORMAT_LX | crate::xbe::FORMAT
+                ) =>
+            {
+                Some(Self::X86_32)
+            }
             // A 16-bit NE module and a DOS program are 16-bit x86 code,
             // segmented.
             crate::ne::ARCHITECTURE if matches!(format, crate::ne::FORMAT | crate::mz::FORMAT) => {
@@ -3989,8 +3996,10 @@ fn analyze_whole_function(
             | AnalysisProfile::PrePeAnySizeDirectory
             | AnalysisProfile::PeAnySizeDirectory
             | AnalysisProfile::PrePeTolerantDirectory
-    ) && image.info.format == "pe"
-        && image.info.architecture == "i386"
+    ) && matches!(
+        image.info.format.as_str(),
+        "pe" | crate::le::FORMAT_LE | crate::le::FORMAT_LX
+    ) && image.info.architecture == "i386"
     {
         return analyze_whole_function(
             image,

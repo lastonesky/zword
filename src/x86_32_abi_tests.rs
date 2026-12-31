@@ -1613,3 +1613,76 @@ fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
 mod pushed_words;
 #[path = "x86_32_restores_tests.rs"]
 mod restored_depth;
+
+#[test]
+fn a_watcom_caller_cleans_up_after_a_call_with_register_arguments() {
+    // push 8; call 0x402000; add esp, 4; ret
+    let code = [
+        0x6a, 0x08, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x83, 0xc4, 0x04, 0xc3,
+    ];
+    let mut g = graph(vec![block(0x401000, &code, &[])]);
+    g.format = "le".to_owned();
+    warn(
+        &mut g,
+        0x402000,
+        &CalleeStack {
+            pops: Ok(0),
+            stack_read: 4,
+            ..CalleeStack::default()
+        },
+    );
+    let selected = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &g);
+    assert!(selected.ir_schema >= crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let ir = crate::ir::lift_function_for_schema(&g, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let effects = effects_of(&ir.blocks, 0x401002);
+    let [
+        Effect::AbiCall {
+            convention: CallConvention::I386(call),
+            ..
+        },
+        ..,
+    ] = effects.as_slice()
+    else {
+        panic!("unexpected effects: {effects:?}");
+    };
+    assert_eq!(call.kind, I386Kind::Watcom);
+    assert_eq!(call.callee_pops, 0);
+    assert_eq!(call.stack_words, Some(1));
+    assert_eq!(call.basis, I386Basis::WatcomDefault);
+}
+
+#[test]
+fn a_watcom_callee_that_removes_stack_words_still_has_register_arguments() {
+    // push 8; call 0x402000; ret   (the callee's `ret 4` removes the word)
+    let code = [0x6a, 0x08, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0xc3];
+    let mut g = graph(vec![block(0x401000, &code, &[])]);
+    g.format = "le".to_owned();
+    warn(
+        &mut g,
+        0x402000,
+        &CalleeStack {
+            pops: Ok(4),
+            stack_read: 4,
+            other: Some("eax"),
+            ..CalleeStack::default()
+        },
+    );
+    let selected = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &g);
+    assert!(selected.ir_schema >= crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let ir = crate::ir::lift_function_for_schema(&g, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let effects = effects_of(&ir.blocks, 0x401002);
+    let [
+        Effect::AbiCall {
+            convention: CallConvention::I386(call),
+            ..
+        },
+        ..,
+    ] = effects.as_slice()
+    else {
+        panic!("unexpected effects: {effects:?}");
+    };
+    assert_eq!(call.kind, I386Kind::Watcom);
+    assert_eq!(call.callee_pops, 4);
+    assert_eq!(call.stack_words, Some(1));
+    assert_eq!(call.basis, I386Basis::CalleeCode);
+}

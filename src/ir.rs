@@ -5474,7 +5474,14 @@ fn lift_function_with_layers(
                     {
                         mz_ir::lift_record(record)
                     } else if graph.architecture == "i386"
-                        && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
+                        && matches!(
+                            graph.format.as_str(),
+                            "elf"
+                                | "pe"
+                                | crate::le::FORMAT_LE
+                                | crate::le::FORMAT_LX
+                                | crate::xbe::FORMAT
+                        )
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
                         let mut lifted = x86_32_ir::lift_record_with_layers(

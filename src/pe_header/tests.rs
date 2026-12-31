@@ -658,7 +658,7 @@ fn ne_stub(signature: &[u8; 2]) -> Vec<u8> {
 }
 
 #[test]
-fn ne_is_recognised_and_decoded_while_le_and_lx_are_unsupported() {
+fn ne_le_and_lx_headers_are_recognized() {
     use crate::pe_header::legacy::{self, LegacyFormat};
     let mut ne = ne_stub(b"NE");
     ne[0x82] = 5;

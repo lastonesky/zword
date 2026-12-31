@@ -1197,6 +1197,9 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
     match (format, architecture) {
         ("elf" | "macho", "x86_64") => Some(CallConvention::SysvAmd64),
         ("pe", "x86_64") => Some(CallConvention::MicrosoftX64),
+        (crate::le::FORMAT_LE | crate::le::FORMAT_LX, "x86" | "i386") => Some(
+            CallConvention::I386(crate::x86_32_abi::watcom_default_call()),
+        ),
         ("elf" | "pe" | "macho", isa) if crate::aarch64::is_aarch64(isa) => {
             Some(CallConvention::Aapcs64)
         }
@@ -1372,15 +1375,16 @@ pub fn function_convention(
         true => go,
         false
             if ir.schema_version >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
-                && side.format == "pe"
+                && matches!(side.format.as_str(), "pe" | "le" | "lx")
                 && side.architecture == "i386" =>
         {
             let rule =
                 crate::x86_32_abi::ReadRule::for_outputs_025(profile.has_outputs_025_later());
-            Some(crate::x86_32_abi::own_convention(
+            Some(crate::x86_32_abi::own_convention_for_format(
                 rule,
                 ir,
                 &side.own_convention,
+                &side.format,
             ))
         }
         false => image_convention(ir.schema_version, side),

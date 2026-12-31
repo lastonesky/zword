@@ -3382,6 +3382,9 @@ impl CalleeNames {
                 }
                 None => builder.partial = true,
             },
+            crate::le::FORMAT_LE | crate::le::FORMAT_LX => {
+                builder.le(image);
+            }
             crate::gba::FORMAT => {
                 for (address, size, name) in crate::gba::data_names() {
                     builder.data.push((address, name));
@@ -6533,6 +6536,40 @@ impl Builder {
                 self.candidates
                     .push((function.address, NameSource::GoRuntime, name.clone(), None));
             }
+        }
+    }
+
+    /// Names from an LE/LX module's name, entry and import tables: exported
+    /// and private entry points become functions, and import fixups name the
+    /// synthetic thunks and data pointer slots the loader redirected them to.
+    fn le(&mut self, image: &Image) {
+        let Some(symbols) = image.le_symbols() else {
+            return;
+        };
+        for entry in &symbols.entries {
+            let (Some(address), Some(name)) = (entry.address, &entry.name) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let source = if entry.exported {
+                NameSource::Export
+            } else {
+                NameSource::LocalSymbol
+            };
+            self.candidates.push((address, source, name.clone(), None));
+        }
+        for (&address, (name, module)) in &symbols.thunks {
+            self.candidates.push((
+                address,
+                NameSource::ImportStub,
+                name.clone(),
+                module.clone(),
+            ));
+        }
+        for (&address, (name, module)) in &symbols.import_slots {
+            self.slots.push((address, name.clone(), module.clone()));
         }
     }
 

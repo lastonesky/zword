@@ -3829,15 +3829,19 @@ pub(crate) fn i386_abi() -> &'static SemanticProfile {
     &BASE_ROWS[(I386_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 79 for a PE i386 graph that selected the plain native row;
+/// Row 79 for a PE, LE or LX i386 graph that selected the plain native row;
 /// otherwise the profile itself, so any other function keeps the bytes of
 /// its earlier profile. IR schema 49 lifts everything the native row's
-/// schema does, and models the calls of PE i386 graphs only.
+/// schema does, and models the calls of i386 graphs (cdecl/stdcall/fastcall/
+/// thiscall for PE, Open Watcom register arguments for LE/LX).
 pub(crate) fn with_i386_abi(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if base == native() && graph.format == "pe" && graph.architecture == "i386" {
+    if base == native()
+        && matches!(graph.format.as_str(), "pe" | "le" | "lx")
+        && graph.architecture == "i386"
+    {
         i386_abi()
     } else {
         base

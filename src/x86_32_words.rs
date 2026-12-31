@@ -23,8 +23,8 @@
 use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use super::{
-    CallStep, CalleeStack, ECX, EDX, ESP, I386Basis, I386Call, I386Kind, ImportEvidence, ReadRule,
-    State, index_of, offset_in_frame, sets_constant,
+    CallStep, CalleeStack, EAX, EBX, ECX, EDX, ESP, I386Basis, I386Call, I386Kind, ImportEvidence,
+    ReadRule, State, index_of, offset_in_frame, sets_constant,
 };
 
 /// Most pushed words followed at once.
@@ -343,6 +343,7 @@ impl Takes {
                 (None, I386Kind::Fastcall) if call.edx_alone => 1 << EDX,
                 (None, I386Kind::Fastcall) => 1 << ECX | 1 << EDX,
                 (None, I386Kind::Thiscall) => 1 << ECX,
+                (None, I386Kind::Watcom) => 1 << EAX | 1 << EDX | 1 << EBX | 1 << ECX,
                 (None, I386Kind::Cdecl | I386Kind::Stdcall | I386Kind::StackProbe) => 0,
             },
             words: call.words_read(import),

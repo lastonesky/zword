@@ -311,6 +311,8 @@ mod mips64;
 mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
+// LE/LX (Linear Executable) format, including DOS/4GW protected mode programs.
+pub mod le;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
 pub mod ne;
 // Plain DOS programs (MZ) without a newer format after the stub.

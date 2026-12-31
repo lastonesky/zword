@@ -701,6 +701,15 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             None if crate::mz::probe(file)?.is_some() => ArtifactKind::Mz,
             None => ArtifactKind::Pe,
         }
+    } else if (bytes.starts_with(b"LE") || bytes.starts_with(b"LX"))
+        && let Some((format, _)) = crate::le::probe(&mut *file).ok().flatten()
+    {
+        // An unbound LE/LX executable (e.g. a DOS32A unbound image) starts
+        // directly with the linear executable header, with no MZ stub.
+        match format {
+            crate::le::LinearFormat::Le => ArtifactKind::Le,
+            crate::le::LinearFormat::Lx => ArtifactKind::Lx,
+        }
     } else if bytes.starts_with(psx::MAGIC) {
         ArtifactKind::PsxExe
     } else if crate::vita::probe(bytes) == Some(crate::vita::Kind::SelfFile) {
@@ -1011,6 +1020,8 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Le
+        | ArtifactKind::Lx
         | ArtifactKind::Mz
         | ArtifactKind::MachO
         | ArtifactKind::PsxExe
@@ -1257,11 +1268,6 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
             match crate::pe_header::legacy::probe(&mut file)? {
                 Some((format, lfanew)) => {
                     let legacy = crate::pe_header::legacy::read(&mut file, format, lfanew)?;
-                    // NE code is decoded now; LE and LX are still unsupported.
-                    if format != crate::pe_header::legacy::LegacyFormat::Ne {
-                        image_status =
-                            Some(ImageUnavailable::unsupported(legacy.reason.to_owned()));
-                    }
                     Some(legacy)
                 }
                 None => None,

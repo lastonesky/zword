@@ -30,6 +30,14 @@ pub(crate) enum ImageInput {
     Paged(Arc<PagedSnapshot>, u64),
     /// Verified sparse source ranges and this reader's logical position.
     Sparse(Arc<SparseSource>, u64),
+    /// Synthesized mapped bytes (e.g. relocated LE/LX objects) appended above
+    /// a base input, and this reader's logical position.
+    Overlay {
+        base: Box<ImageInput>,
+        overlay_offset: u64,
+        overlay: Arc<[u8]>,
+        position: u64,
+    },
 }
 
 impl From<File> for ImageInput {
@@ -44,6 +52,10 @@ fn unexpected_eof() -> io::Error {
 
 impl ImageInput {
     pub(super) fn buffer_positional_reads(&mut self, range: Option<&Range<u64>>) {
+        if let Self::Overlay { base, .. } = self {
+            base.buffer_positional_reads(range);
+            return;
+        }
         if let Self::File(file, buffer @ None) = self
             && let Ok(metadata) = file.metadata()
         {
@@ -70,17 +82,33 @@ impl ImageInput {
         Self::Sparse(source, 0)
     }
 
+    /// Append immutable synthesized bytes above `base`. The overlay starts at
+    /// `overlay_offset`, normally the base file's length.
+    pub(crate) fn with_overlay(base: Self, overlay_offset: u64, overlay: Arc<[u8]>) -> Self {
+        Self::Overlay {
+            base: Box::new(base),
+            overlay_offset,
+            overlay,
+            position: 0,
+        }
+    }
+
     pub(super) fn owned_bytes(&self) -> Option<&Arc<[u8]>> {
         match self {
             Self::File(..) | Self::Paged(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(cursor.get_ref()),
+            Self::Overlay { base, .. } => base.owned_bytes(),
         }
     }
 
     /// Whether this reader can reopen one standalone native image from the
     /// same verified bytes. A sparse cache needs all of its source handles.
     pub(crate) fn is_verified_capture(&self) -> bool {
-        matches!(self, Self::Owned(_) | Self::Paged(..))
+        match self {
+            Self::Owned(_) | Self::Paged(..) => true,
+            Self::File(..) | Self::Sparse(..) => false,
+            Self::Overlay { base, .. } => base.is_verified_capture(),
+        }
     }
 
     /// A reader at the start of the same verified capture: bytes that were
@@ -91,6 +119,17 @@ impl ImageInput {
             Self::File(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(Self::from_bytes(Arc::clone(cursor.get_ref()))),
             Self::Paged(snapshot, _) => Some(Self::from_paged(Arc::clone(snapshot))),
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                ..
+            } => Some(Self::Overlay {
+                base: Box::new(base.verified_capture()?),
+                overlay_offset: *overlay_offset,
+                overlay: Arc::clone(overlay),
+                position: 0,
+            }),
         }
     }
 
@@ -101,6 +140,7 @@ impl ImageInput {
         match self {
             Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(snapshot.id),
+            Self::Overlay { base, .. } => base.capture_id(),
         }
     }
 
@@ -109,6 +149,7 @@ impl ImageInput {
         match self {
             Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(Arc::clone(&snapshot.tables)),
+            Self::Overlay { base, .. } => base.capture_tables(),
         }
     }
 
@@ -117,6 +158,7 @@ impl ImageInput {
         match self {
             Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(CaptureReader(Arc::clone(snapshot))),
+            Self::Overlay { base, .. } => base.capture_reader(),
         }
     }
 
@@ -126,6 +168,19 @@ impl ImageInput {
             Self::Owned(cursor) => Ok(cursor.get_ref().len() as u64),
             Self::Paged(snapshot, _) => Ok(snapshot.len),
             Self::Sparse(source, _) => Ok(source.manifest().source_size),
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                ..
+            } => {
+                let overlay_end = overlay_offset
+                    .checked_add(overlay.len() as u64)
+                    .ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidInput, "overlay length overflow")
+                    })?;
+                Ok(base.len()?.max(overlay_end))
+            }
         }
     }
 
@@ -135,6 +190,17 @@ impl ImageInput {
             Self::Owned(cursor) => Ok(Self::Owned(cursor.clone())),
             Self::Paged(snapshot, position) => Ok(Self::Paged(Arc::clone(snapshot), *position)),
             Self::Sparse(source, position) => Ok(Self::Sparse(Arc::clone(source), *position)),
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                position,
+            } => Ok(Self::Overlay {
+                base: Box::new(base.try_clone()?),
+                overlay_offset: *overlay_offset,
+                overlay: Arc::clone(overlay),
+                position: *position,
+            }),
         }
     }
 
@@ -169,6 +235,12 @@ impl ImageInput {
                 .read_exact_at(offset, bytes)
                 .map(|_| ())
                 .map_err(|error| io::Error::new(ErrorKind::Other, error)),
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                ..
+            } => overlay_read_exact_at(base, *overlay_offset, overlay, offset, bytes),
         }
     }
 }
@@ -197,6 +269,31 @@ impl Read for ImageInput {
                 *position += count as u64;
                 Ok(count)
             }
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                position,
+            } => {
+                let overlay_end = overlay_offset
+                    .checked_add(overlay.len() as u64)
+                    .unwrap_or(u64::MAX);
+                let total = base.len()?.max(overlay_end);
+                let left = total.saturating_sub(*position);
+                let count = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                if count == 0 {
+                    return Ok(0);
+                }
+                overlay_read_exact_at(
+                    base,
+                    *overlay_offset,
+                    overlay,
+                    *position,
+                    &mut bytes[..count],
+                )?;
+                *position += count as u64;
+                Ok(count)
+            }
         }
     }
 
@@ -222,6 +319,23 @@ impl Read for ImageInput {
                     .map_err(|error| io::Error::new(ErrorKind::Other, error))?;
                 *position += bytes.len() as u64;
                 Ok(())
+            }
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                position,
+            } => {
+                let total = base
+                    .len()?
+                    .max(overlay_offset.saturating_add(overlay.len() as u64));
+                let result =
+                    overlay_read_exact_at(base, *overlay_offset, overlay, *position, bytes);
+                *position = match result {
+                    Ok(()) => (*position).saturating_add(bytes.len() as u64),
+                    Err(_) => (*position).max(total),
+                };
+                result
             }
         }
     }
@@ -260,8 +374,67 @@ impl Seek for ImageInput {
                 })?;
                 Ok(*current)
             }
+            Self::Overlay {
+                base,
+                overlay_offset,
+                overlay,
+                position: current,
+            } => {
+                let total = base
+                    .len()?
+                    .max(overlay_offset.saturating_add(overlay.len() as u64));
+                let target = match position {
+                    SeekFrom::Start(offset) => Some(offset),
+                    SeekFrom::End(delta) => total.checked_add_signed(delta),
+                    SeekFrom::Current(delta) => current.checked_add_signed(delta),
+                };
+                *current = target.ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?;
+                Ok(*current)
+            }
         }
     }
+}
+
+/// Positional read across a base input and its appended overlay.
+fn overlay_read_exact_at(
+    base: &mut ImageInput,
+    overlay_offset: u64,
+    overlay: &[u8],
+    offset: u64,
+    bytes: &mut [u8],
+) -> io::Result<()> {
+    let overlay_end = overlay_offset
+        .checked_add(overlay.len() as u64)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "overlay length overflow"))?;
+    if offset >= overlay_end {
+        return base.read_exact_at(offset, bytes);
+    }
+    if offset >= overlay_offset {
+        let start = (offset - overlay_offset) as usize;
+        let count = bytes.len().min(overlay.len() - start);
+        bytes[..count].copy_from_slice(&overlay[start..start + count]);
+        if count < bytes.len() {
+            base.read_exact_at(overlay_end, &mut bytes[count..])?;
+        }
+        return Ok(());
+    }
+    let before = (overlay_offset - offset).min(bytes.len() as u64) as usize;
+    if before > 0 {
+        base.read_exact_at(offset, &mut bytes[..before])?;
+    }
+    if before < bytes.len() {
+        let count = (bytes.len() - before).min(overlay.len());
+        bytes[before..before + count].copy_from_slice(&overlay[..count]);
+        if count < bytes.len() - before {
+            base.read_exact_at(overlay_end, &mut bytes[before + count..])?;
+        }
+    }
+    Ok(())
 }
 
 /// A bounded window for adjacent positional reads of an immutable store input.

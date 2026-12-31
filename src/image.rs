@@ -512,6 +512,8 @@ pub struct Image {
     high_vm_segments: BTreeSet<usize>,
     fileset_header: Option<Box<FilesetHeader>>,
     dyld: Option<DyldImage>,
+    /// Names recovered from LE/LX name, entry and import tables.
+    le_symbols: Option<Arc<crate::le::LeSymbols>>,
 }
 
 /// The already verified bytes of a single native snapshot: held whole, or
@@ -1338,6 +1340,31 @@ impl Image {
         } else {
             false
         };
+        // LE/LX objects are scattered across paged file data and patched by
+        // fixup records. Lay them out into an appended overlay before any
+        // other format parser sees the source.
+        if let Some((linear, file_len)) = crate::le::load_overlay(&mut source)? {
+            source = ImageInput::with_overlay(source, file_len, linear.overlay);
+            let function_evidence = FunctionEvidence::for_source(&source);
+            return Ok(Self {
+                info: linear.info,
+                path: path.to_path_buf(),
+                file: Mutex::new(source),
+                elf_metadata: ElfMetadata::default(),
+                function_evidence,
+                open_warnings: linear.warnings,
+                go_call_index: OnceLock::new(),
+                pe_import_index: OnceLock::new(),
+                ne_relocations: OnceLock::new(),
+                xbe_kernel_imports: Vec::new(),
+                vector_entries: Vec::new(),
+                macho_slice: None,
+                high_vm_segments: BTreeSet::new(),
+                fileset_header: None,
+                dyld: None,
+                le_symbols: Some(Arc::new(linear.symbols)),
+            });
+        }
         let mut open_warnings = Vec::new();
         let mut mz = None;
         let mut xbe_kernel_imports = Vec::new();
@@ -1564,6 +1591,7 @@ impl Image {
             high_vm_segments,
             fileset_header: None,
             dyld: None,
+            le_symbols: None,
         })
     }
 
@@ -1791,6 +1819,7 @@ impl Image {
                 high_vm_segments,
                 fileset_header: None,
                 dyld: None,
+                le_symbols: None,
             },
             slice,
         ))
@@ -1917,6 +1946,7 @@ impl Image {
                 stamp,
             })),
             dyld: None,
+            le_symbols: None,
         })
     }
 
@@ -2003,6 +2033,7 @@ impl Image {
             high_vm_segments: BTreeSet::new(),
             fileset_header: None,
             dyld: None,
+            le_symbols: None,
         })
     }
 
@@ -2231,6 +2262,7 @@ impl Image {
                 warnings,
                 cache: None,
             }),
+            le_symbols: None,
         };
         Ok((image, selected.companions))
     }
@@ -3118,6 +3150,11 @@ impl Image {
             bind(row.offset, row.info)
         });
         Ok(slots)
+    }
+
+    /// Names recovered from an LE/LX module's name, entry and import tables.
+    pub(crate) fn le_symbols(&self) -> Option<&crate::le::LeSymbols> {
+        self.le_symbols.as_deref()
     }
 
     /// Loader-bound import slots of an ELF64 or 64-bit Mach-O image, keyed by

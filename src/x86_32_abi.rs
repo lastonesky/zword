@@ -84,9 +84,31 @@ pub enum I386Kind {
     Fastcall,
     /// `this` in ECX, the arguments on the stack, removed by the callee.
     Thiscall,
+    /// Open Watcom's register convention: the first four arguments in EAX,
+    /// EDX, EBX and ECX, the rest on the stack, removed by the caller.
+    Watcom,
     /// The MSVC stack probe (`_alloca_probe`, `__chkstk`): it moves the
     /// stack pointer down by EAX bytes and returns.
     StackProbe,
+}
+
+/// Whether `format` is an LE/LX linear executable, whose default i386
+/// convention is Open Watcom's register convention.
+pub(crate) fn is_watcom_format(format: &str) -> bool {
+    matches!(format, crate::le::FORMAT_LE | crate::le::FORMAT_LX)
+}
+
+/// The Watcom default convention for a call whose stack cleanup is not
+/// contradicted by stronger evidence.
+pub(crate) const fn watcom_default_call() -> I386Call {
+    I386Call {
+        kind: I386Kind::Watcom,
+        callee_pops: 0,
+        stack_words: None,
+        basis: I386Basis::WatcomDefault,
+        reads: None,
+        edx_alone: false,
+    }
 }
 
 impl I386Kind {
@@ -96,6 +118,7 @@ impl I386Kind {
             Self::Stdcall => "i386_stdcall",
             Self::Fastcall => "i386_fastcall",
             Self::Thiscall => "i386_thiscall",
+            Self::Watcom => "i386_watcom",
             Self::StackProbe => "i386_stack_probe",
         }
     }
@@ -107,6 +130,7 @@ impl I386Kind {
             Self::Cdecl | Self::Stdcall => &["esp"],
             Self::Fastcall => &["esp", "ecx", "edx"],
             Self::Thiscall => &["esp", "ecx"],
+            Self::Watcom => &["esp", "eax", "edx", "ebx", "ecx"],
             Self::StackProbe => &["esp", "eax"],
         }
     }
@@ -117,6 +141,7 @@ impl I386Kind {
             Self::Cdecl | Self::Stdcall | Self::StackProbe => &[],
             Self::Fastcall => &["ecx", "edx"],
             Self::Thiscall => &["ecx"],
+            Self::Watcom => &["eax", "edx", "ebx", "ecx"],
         }
     }
 }
@@ -146,6 +171,9 @@ pub enum I386Basis {
     /// (observed): `__guard_check_icall_fptr`, called with the target in
     /// ECX and removing nothing.
     GuardCheck,
+    /// The image's default Open Watcom register convention for LE/LX code
+    /// (inferred from the format and the call's caller cleanup).
+    WatcomDefault,
 }
 
 impl I386Basis {
@@ -159,6 +187,7 @@ impl I386Basis {
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
+            Self::WatcomDefault => "watcom default",
         }
     }
 }
@@ -535,8 +564,10 @@ const REGISTERS: [(Register, &str); 8] = [
     (Register::ESI, "esi"),
     (Register::EDI, "edi"),
 ];
-const ECX: usize = 1;
-const EDX: usize = 2;
+pub(super) const EAX: usize = 0;
+pub(super) const ECX: usize = 1;
+pub(super) const EDX: usize = 2;
+pub(super) const EBX: usize = 3;
 const ESP: usize = 4;
 const EBP: usize = 5;
 /// EAX, ECX and EDX: what a call under every convention may change.
@@ -578,7 +609,7 @@ fn index_of(register: Register) -> Option<usize> {
 /// record what the code of each direct callee shows about its interface.
 /// The warnings are evidence, not gaps: they mark nothing partial.
 pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: AnalysisProfile) {
-    if graph.format != "pe" || graph.architecture != "i386" {
+    if !matches!(graph.format.as_str(), "pe" | "le" | "lx") || graph.architecture != "i386" {
         return;
     }
     if let Some(imports) = pe32_imports(image) {
@@ -2288,9 +2319,10 @@ pub(crate) fn model_calls(
     blocks: &mut [IrBlock],
     schema_version: u32,
 ) -> usize {
-    if graph.format != "pe" || graph.blocks.len() != blocks.len() {
+    if !matches!(graph.format.as_str(), "pe" | "le" | "lx") || graph.blocks.len() != blocks.len() {
         return 0;
     }
+    let watcom = is_watcom_format(&graph.format);
     let callees = callee_summaries(graph);
     let mut decisions: HashMap<u64, Result<Decision, String>> = HashMap::new();
     // The constants the pushes right before each call left at the call's
@@ -2338,7 +2370,7 @@ pub(crate) fn model_calls(
             };
             let decision = match straight {
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
-                _ => decide(target, record, &callees, cleanup, returns).map(Decision::Call),
+                _ => decide(target, record, &callees, cleanup, returns, watcom).map(Decision::Call),
             };
             if matches!(decision, Ok(Decision::Inline(..))) {
                 pushed.insert(record.address, pushes_before(block, index));
@@ -2641,8 +2673,19 @@ fn decide(
     callees: &HashMap<u64, CalleeStack>,
     cleanup: Option<u16>,
     returns: bool,
+    watcom: bool,
 ) -> Result<I386Call, String> {
     let words = |bytes: u16| u8::try_from(bytes / 4).ok();
+    let plain_kind = if watcom {
+        I386Kind::Watcom
+    } else {
+        I386Kind::Cdecl
+    };
+    let plain_basis = if watcom {
+        I386Basis::WatcomDefault
+    } else {
+        I386Basis::CallerCleanup
+    };
     // An import, from its name or prototype.
     if let Some(import) = &record.pe_import {
         let evidence = import_evidence(&import.target)?;
@@ -2677,18 +2720,30 @@ fn decide(
             });
         }
         if let Some(other) = callee.other {
-            return Err(format!(
-                "the callee 0x{address:x} reads {other} at entry, outside the 32-bit conventions"
-            ));
+            // EAX and EBX are Watcom argument registers, not outside inputs,
+            // whether or not the callee also removes stack words.
+            let watcom_input = watcom && matches!(other, "eax" | "ebx");
+            if !watcom_input {
+                return Err(format!(
+                    "the callee 0x{address:x} reads {other} at entry, outside the 32-bit conventions"
+                ));
+            }
         }
         // A graph made before 0.2.5 has no word on what is read.
-        let edx_alone = callee.reads.is_some() && callee.edx && !callee.ecx;
-        let kind_for = |pops: u16| match (callee.ecx, callee.edx) {
-            (true, true) => I386Kind::Fastcall,
-            (true, false) => I386Kind::Thiscall,
-            (false, true) => I386Kind::Fastcall,
-            (false, false) if pops > 0 => I386Kind::Stdcall,
-            (false, false) => I386Kind::Cdecl,
+        let edx_alone = !watcom && callee.reads.is_some() && callee.edx && !callee.ecx;
+        let kind_for = |pops: u16| {
+            if watcom {
+                // Register arguments stay register arguments whether or not
+                // the callee removes stack words; `callee_pops` says which.
+                return I386Kind::Watcom;
+            }
+            match (callee.ecx, callee.edx) {
+                (true, true) => I386Kind::Fastcall,
+                (true, false) => I386Kind::Thiscall,
+                (false, true) => I386Kind::Fastcall,
+                (false, false) if pops > 0 => I386Kind::Stdcall,
+                (false, false) => I386Kind::Cdecl,
+            }
         };
         match &callee.pops {
             Ok(pops) => {
@@ -2710,7 +2765,11 @@ fn decide(
                     kind,
                     callee_pops: *pops,
                     stack_words,
-                    basis: I386Basis::CalleeCode,
+                    basis: if kind == I386Kind::Watcom && *pops == 0 {
+                        I386Basis::WatcomDefault
+                    } else {
+                        I386Basis::CalleeCode
+                    },
                     reads: callee.reads,
                     edx_alone,
                 });
@@ -2732,7 +2791,11 @@ fn decide(
                 // A plain return and independently observed caller cleanup
                 // describe the same stack effect. The caller's evidence
                 // suffices unless the convention needs register arguments.
-                let caller_cleanup = cleanup.filter(|_| !callee.ecx && !callee.edx);
+                let caller_cleanup = if watcom {
+                    cleanup
+                } else {
+                    cleanup.filter(|_| !callee.ecx && !callee.edx)
+                };
                 let use_cleanup = callee.caller_cleanup_first && caller_cleanup.is_some();
                 if let Some(bytes) = callee.inferred_pops
                     && !use_cleanup
@@ -2761,10 +2824,10 @@ fn decide(
                 }
                 if let Some(bytes) = caller_cleanup {
                     return Ok(I386Call {
-                        kind: I386Kind::Cdecl,
+                        kind: plain_kind,
                         callee_pops: 0,
                         stack_words: words(bytes),
-                        basis: I386Basis::CallerCleanup,
+                        basis: plain_basis,
                         reads: callee.reads,
                         edx_alone,
                     });
@@ -2791,20 +2854,20 @@ fn decide(
     }
     if !returns {
         return Ok(I386Call {
-            kind: I386Kind::Cdecl,
+            kind: plain_kind,
             callee_pops: 0,
             stack_words: None,
-            basis: I386Basis::CallerCleanup,
+            basis: plain_basis,
             reads: None,
             edx_alone: false,
         });
     }
     match cleanup {
         Some(bytes) => Ok(I386Call {
-            kind: I386Kind::Cdecl,
+            kind: plain_kind,
             callee_pops: 0,
             stack_words: words(bytes),
-            basis: I386Basis::CallerCleanup,
+            basis: plain_basis,
             reads: None,
             edx_alone: false,
         }),
@@ -2884,11 +2947,24 @@ pub(crate) fn header_conventions(
 ///
 /// Several layers ask for the convention of the function at hand; `known` keeps
 /// the answer of the last one.
+#[cfg(test)]
 pub(crate) fn own_convention(
     rule: ReadRule,
     ir: &crate::ir::FunctionIr,
     known: &KnownConvention,
 ) -> CallConvention {
+    own_convention_for_format(rule, ir, known, "pe")
+}
+
+/// The convention a function's own interface is summarised under, for an
+/// image of `format` (`"pe"` or an LE/LX linear executable).
+pub(crate) fn own_convention_for_format(
+    rule: ReadRule,
+    ir: &crate::ir::FunctionIr,
+    known: &KnownConvention,
+    format: &str,
+) -> CallConvention {
+    let watcom = is_watcom_format(format);
     let mut pops: Option<u16> = None;
     let mut mixed = false;
     for effect in ir
@@ -2905,7 +2981,11 @@ pub(crate) fn own_convention(
         }
     }
     let pops = if mixed { 0 } else { pops.unwrap_or(0) };
-    let by_returns = if pops > 0 {
+    let by_returns = if watcom {
+        // Register arguments stay register arguments whether or not the
+        // function removes stack words; `callee_pops` says which.
+        I386Kind::Watcom
+    } else if pops > 0 {
         I386Kind::Stdcall
     } else {
         I386Kind::Cdecl
@@ -2923,14 +3003,28 @@ pub(crate) fn own_convention(
     if let Some(found) = known.of(&from) {
         return found;
     }
-    let modeled = from.modeled.iter().copied().collect();
-    let (kind, basis) = match entry_registers(rule, ir, &modeled) {
-        Some((true, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((true, false)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
-        // EDX without ECX: the second register argument is read, as a
-        // callee's summary reads it (see `decide`'s `kind_for`).
-        Some((false, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((false, false)) | None => (by_returns, I386Basis::OwnReturns),
+    let (kind, basis) = if watcom {
+        // Watcom reads its first four arguments from EAX, EDX, EBX and ECX;
+        // the generic entry walk treats EAX/EBX as outside inputs, so the
+        // register details do not distinguish the convention here.
+        (
+            by_returns,
+            if pops > 0 {
+                I386Basis::OwnReturns
+            } else {
+                I386Basis::WatcomDefault
+            },
+        )
+    } else {
+        let modeled = from.modeled.iter().copied().collect();
+        match entry_registers(rule, ir, &modeled) {
+            Some((true, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+            Some((true, false)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
+            // EDX without ECX: the second register argument is read, as a
+            // callee's summary reads it (see `decide`'s `kind_for`).
+            Some((false, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+            Some((false, false)) | None => (by_returns, I386Basis::OwnReturns),
+        }
     };
     let found = CallConvention::I386(I386Call {
         kind,

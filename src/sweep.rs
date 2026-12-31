@@ -7316,8 +7316,6 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
             "this 16-bit NE module's header or segment table is truncated or malformed: zword \
              maps an NE module only when its segment table and every segment fit in the file"
         }
-        ArtifactKind::Le => crate::pe_header::legacy::LegacyFormat::Le.reason(),
-        ArtifactKind::Lx => crate::pe_header::legacy::LegacyFormat::Lx.reason(),
         // MH_PRELOAD (filetype 5): firmware whose segments describe a
         // preloaded memory image rather than a file the Mach-O loader maps.
         ArtifactKind::MachO
@@ -7339,6 +7337,8 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Le
+        | ArtifactKind::Lx
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe

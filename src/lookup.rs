@@ -587,6 +587,8 @@ pub fn open_image(
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Le
+        | ArtifactKind::Lx
         | ArtifactKind::Mz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba

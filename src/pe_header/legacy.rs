@@ -1,7 +1,7 @@
 //! Recognition of the pre-PE executable formats an MZ stub can lead to: NE
-//! (16-bit Windows 3.x and OS/2 1.x), LE (Windows 3.x/9x virtual device
-//! drivers, OS/2 2.x) and LX (32-bit OS/2). zword decodes none of them; it
-//! reports the format with an explicit unsupported state and a few header
+//! (16-bit Windows 3.x and OS/2 1.x), LE (DOS/4GW, DOS/16, Windows 3.x/9x
+//! virtual device drivers, OS/2 2.x) and LX (32-bit OS/2). NE, LE and LX are
+//! decoded into laid-out images; this module also reports a few cheap header
 //! fields read with bounds.
 
 use std::{
@@ -26,18 +26,17 @@ impl LegacyFormat {
                 "16-bit NE (Windows 3.x / OS/2): decoded as 16-bit x86 over a segment-linearized address space"
             }
             Self::Le => {
-                "unsupported executable format: LE linear executable (Windows 3.x/9x VxD, OS/2 2.x)"
+                "LE linear executable (DOS/4GW, DOS/16, Windows 3.x/9x VxD, OS/2 2.x): decoded as 32-bit x86 over reconstructed, relocated objects"
             }
-            Self::Lx => "unsupported executable format: 32-bit LX (OS/2 2.x and later)",
+            Self::Lx => {
+                "32-bit LX linear executable (OS/2 2.x and later): decoded as 32-bit x86 over reconstructed, relocated objects"
+            }
         }
     }
 
     /// The inspection state of this format's code.
     pub fn status(self) -> &'static str {
-        match self {
-            Self::Ne => "decoded",
-            Self::Le | Self::Lx => "unsupported",
-        }
+        "decoded"
     }
 }
 
@@ -71,7 +70,7 @@ pub fn probe(file: &mut File) -> io::Result<Option<(LegacyFormat, u32)>> {
 #[derive(Debug, Clone, Serialize)]
 pub struct LegacyExecutable {
     pub format: LegacyFormat,
-    /// Always `unsupported`: no code of these formats is decoded.
+    /// Always `decoded`: NE, LE and LX images are laid out and analyzed.
     pub status: &'static str,
     pub reason: &'static str,
     /// File offset of the NE/LE/LX header (e_lfanew).

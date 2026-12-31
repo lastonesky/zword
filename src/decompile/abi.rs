@@ -131,6 +131,8 @@ pub enum AbiId {
     I386Stdcall,
     I386Fastcall,
     I386Thiscall,
+    /// Open Watcom's register convention (`__watcall`, DOS/4GW default).
+    I386Watcom,
     /// AAPCS32 base variant: floating-point values travel in core registers.
     Aapcs32,
     /// AAPCS32 VFP variant (`-mfloat-abi=hard`).
@@ -161,7 +163,7 @@ pub enum AbiId {
 }
 
 impl AbiId {
-    pub const ALL: [AbiId; 23] = [
+    pub const ALL: [AbiId; 24] = [
         Self::SysvAmd64,
         Self::MicrosoftX64,
         Self::Aapcs64,
@@ -171,6 +173,7 @@ impl AbiId {
         Self::I386Stdcall,
         Self::I386Fastcall,
         Self::I386Thiscall,
+        Self::I386Watcom,
         Self::Aapcs32,
         Self::Aapcs32Vfp,
         Self::MipsO32,
@@ -198,6 +201,7 @@ impl AbiId {
             Self::I386Stdcall => &I386_STDCALL,
             Self::I386Fastcall => &I386_FASTCALL,
             Self::I386Thiscall => &I386_THISCALL,
+            Self::I386Watcom => &I386_WATCOM,
             Self::Aapcs32 => &AAPCS32,
             Self::Aapcs32Vfp => &AAPCS32_VFP,
             Self::MipsO32 => &MIPS_O32,
@@ -244,6 +248,7 @@ impl AbiId {
             ("raw_firmware", _) if arm64 => Some(Self::Aapcs64Darwin),
             ("raw_firmware" | crate::gba::FORMAT, _) if arm32 => Some(Self::Aapcs32),
             ("pe", _) if arm64 => Some(Self::Aapcs64Windows),
+            (crate::le::FORMAT_LE | crate::le::FORMAT_LX, "x86" | "i386") => Some(Self::I386Watcom),
             ("elf" | "pe" | "macho", "x86" | "i386") => Some(Self::I386Cdecl),
             ("pe", _) if arm32 => Some(Self::Aapcs32Vfp),
             ("elf" | "macho", _) if arm32 => Some(Self::Aapcs32),
@@ -291,13 +296,23 @@ impl AbiId {
     pub fn for_declared(self, declared: DeclaredConvention) -> Option<Self> {
         let i386 = matches!(
             self,
-            Self::I386Cdecl | Self::I386Stdcall | Self::I386Fastcall | Self::I386Thiscall
+            Self::I386Cdecl
+                | Self::I386Stdcall
+                | Self::I386Fastcall
+                | Self::I386Thiscall
+                | Self::I386Watcom
         );
         let amd64 = matches!(self, Self::SysvAmd64 | Self::MicrosoftX64);
         match declared {
+            // Watcom's `cdecl` keyword selects its stack-based C convention;
+            // its `__fastcall` is the register convention itself.
             DeclaredConvention::C => Some(if i386 { Self::I386Cdecl } else { self }),
             DeclaredConvention::Stdcall => Some(if i386 { Self::I386Stdcall } else { self }),
-            DeclaredConvention::Fastcall => Some(if i386 { Self::I386Fastcall } else { self }),
+            DeclaredConvention::Fastcall => Some(match self {
+                Self::I386Watcom => Self::I386Watcom,
+                _ if i386 => Self::I386Fastcall,
+                _ => self,
+            }),
             DeclaredConvention::Thiscall => Some(if i386 { Self::I386Thiscall } else { self }),
             DeclaredConvention::Vectorcall => (!i386 && !amd64).then_some(self),
             DeclaredConvention::MsAbi => Some(if amd64 { Self::MicrosoftX64 } else { self }),
@@ -553,6 +568,20 @@ pub static I386_THISCALL: AbiModel = AbiModel {
     name: "i386_thiscall",
     int_args: &["ecx"],
     callee_pops: true,
+    variadic: VariadicRule::Fallback(AbiId::I386Cdecl),
+    ..I386_CDECL
+};
+
+/// Open Watcom's 32-bit register convention (`__watcall`), the default of
+/// Watcom C/C++ and DOS/4GW programs. The first four arguments of four bytes
+/// or fewer go in EAX, EDX, EBX and ECX; additional arguments go on the stack
+/// and the caller removes them. EBX is a non-volatile argument register, and
+/// variadic functions switch to the stack-based C convention.
+pub static I386_WATCOM: AbiModel = AbiModel {
+    id: AbiId::I386Watcom,
+    name: "i386_watcom",
+    int_args: &["eax", "edx", "ebx", "ecx"],
+    callee_pops: false,
     variadic: VariadicRule::Fallback(AbiId::I386Cdecl),
     ..I386_CDECL
 };
@@ -1453,9 +1482,11 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::SysvAmd64 => sysv_amd64(model, shape),
         AbiId::MicrosoftX64 => microsoft_x64(model, shape),
         AbiId::Aapcs64 | AbiId::Aapcs64Darwin | AbiId::Aapcs64Windows => aapcs64(model, shape),
-        AbiId::I386Cdecl | AbiId::I386Stdcall | AbiId::I386Fastcall | AbiId::I386Thiscall => {
-            i386(model, shape, fell_back)
-        }
+        AbiId::I386Cdecl
+        | AbiId::I386Stdcall
+        | AbiId::I386Fastcall
+        | AbiId::I386Thiscall
+        | AbiId::I386Watcom => i386(model, shape, fell_back),
         AbiId::Aapcs32 | AbiId::Aapcs32Vfp => aapcs32(model, shape),
         AbiId::MipsO32 => mips_o32(model, shape),
         AbiId::GoInternalAmd64 | AbiId::GoInternalArm64 => go_internal(model, shape),
@@ -2297,12 +2328,13 @@ fn i386(model: &AbiModel, shape: &CallShape<'_>, fell_back: bool) -> Assignment 
                     _ => {
                         // The hidden result pointer is passed like a leading
                         // pointer argument. Under fastcall that makes it the
-                        // first register argument (ecx), and the first
-                        // integer parameter moves to edx. Under stdcall it is
-                        // the first stack slot; under thiscall `this` keeps
-                        // ecx and the pointer is the first stack slot.
+                        // first register argument (ecx), and under Watcom
+                        // eax; the first integer parameter moves to the next
+                        // register. Under stdcall it is the first stack slot;
+                        // under thiscall `this` keeps ecx and the pointer is
+                        // the first stack slot.
                         let pointer = match (model.id, model.int_args.first()) {
-                            (AbiId::I386Fastcall, Some(register)) => {
+                            (AbiId::I386Fastcall | AbiId::I386Watcom, Some(register)) => {
                                 next_register = 1;
                                 Place::Regs(RegList::one(register))
                             }
@@ -2797,6 +2829,41 @@ mod tests {
         );
         assert_eq!(assigned.results, [RetLoc::Regs(RegList::one("mips_r2"))]);
         assert_eq!(assigned.stack_arg_bytes, Some(8));
+    }
+
+    #[test]
+    fn watcom_uses_registers_for_the_first_four_integer_arguments() {
+        assert_eq!(AbiId::default_for("le", "i386"), Some(AbiId::I386Watcom));
+        assert_eq!(AbiId::default_for("lx", "i386"), Some(AbiId::I386Watcom));
+        assert_eq!(AbiId::default_for("pe", "i386"), Some(AbiId::I386Cdecl));
+        let word = ParamKind::Integer { bytes: 4 };
+        let assigned = assign(
+            &I386_WATCOM,
+            &CallShape {
+                params: &[word, word, word, word, word],
+                results: &[word],
+                variadic_from: None,
+            },
+        );
+        assert_eq!(assigned.status, AssignStatus::Complete);
+        for (parameter, register) in assigned.params[..4]
+            .iter()
+            .zip(["eax", "edx", "ebx", "ecx"])
+        {
+            assert_eq!(parameter.place.registers(), &[register]);
+        }
+        assert_eq!(
+            assigned.params[4].place.stack(),
+            Some(StackSlot {
+                call_sp_offset: 0,
+                entry_sp_offset: 4,
+                bytes: 4,
+            })
+        );
+        assert_eq!(assigned.stack_arg_bytes, Some(4));
+        assert!(!I386_WATCOM.callee_pops);
+        assert!(I386_WATCOM.preserved.contains(&"ebx"));
+        assert_eq!(I386_WATCOM.name, "i386_watcom");
     }
 
     #[test]

@@ -6694,14 +6694,17 @@ impl Zword {
             let pe_header = info.pe_header.take();
             let status = match info.kind {
                 artifact::ArtifactKind::Unknown
-                | artifact::ArtifactKind::EncryptedDmg
-                | artifact::ArtifactKind::Le
-                | artifact::ArtifactKind::Lx => "unsupported",
+                | artifact::ArtifactKind::EncryptedDmg => "unsupported",
                 // A 16-bit NE module whose image opens has a segment-
                 // linearized layout, but inspection does not list its entry,
                 // import and resource tables: partial. The segments of a
-                // plain DOS program are inferred: partial too.
-                artifact::ArtifactKind::Ne | artifact::ArtifactKind::Mz => {
+                // plain DOS program are inferred: partial too. LE/LX objects
+                // and relocations are reconstructed, but import fixups are
+                // resolved by the DOS extender at run time: partial.
+                artifact::ArtifactKind::Ne
+                | artifact::ArtifactKind::Le
+                | artifact::ArtifactKind::Lx
+                | artifact::ArtifactKind::Mz => {
                     if info.image.is_some() {
                         "partial"
                     } else {

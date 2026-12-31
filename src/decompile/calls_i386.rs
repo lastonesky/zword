@@ -830,10 +830,16 @@ pub(in crate::decompile) fn with_tail_pops(
     };
     let passed = call.kind.argument_registers();
     let takes = |root| passed.contains(&root) || hands_on(function, root);
-    let kind = match (takes("ecx"), takes("edx")) {
-        (_, true) => I386Kind::Fastcall,
-        (true, false) => I386Kind::Thiscall,
-        (false, false) => call.kind,
+    let kind = if call.kind == I386Kind::Watcom {
+        // Watcom's register arguments are EAX, EDX, EBX and ECX; the
+        // ECX/EDX-only tail rules describe the MS conventions.
+        call.kind
+    } else {
+        match (takes("ecx"), takes("edx")) {
+            (_, true) => I386Kind::Fastcall,
+            (true, false) => I386Kind::Thiscall,
+            (false, false) => call.kind,
+        }
     };
     if kind != call.kind {
         (call.kind, call.basis) = (kind, I386Basis::OwnEntry);
